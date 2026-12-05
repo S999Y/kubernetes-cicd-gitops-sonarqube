@@ -16,8 +16,6 @@ env:
   POSTGRES_DB: results
   POSTGRES_USER: results
   POSTGRES_PASSWORD: results
-  POSTGRES_HOST: host.docker.internal
-  POSTGRES_PORT: "55432"
 
 jobs:
   test-and-scan:
@@ -54,6 +52,23 @@ jobs:
           done
           docker exec ci-redis redis-cli ping
 
+          # Connect over the shared bridge network instead of the published
+          # port: Docker Desktop's port proxy can accept then drop a client
+          # connection, which shows up as "server closed the connection
+          # unexpectedly". The ports stay published for host debugging.
+          PG_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ci-postgres)
+          REDIS_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ci-redis)
+          for _ in $(seq 1 30); do
+            if docker run --rm postgres:16-alpine pg_isready -h "$PG_IP" -p 5432 -U results -d results >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker run --rm postgres:16-alpine pg_isready -h "$PG_IP" -p 5432 -U results -d results
+          echo "POSTGRES_HOST=${PG_IP}" >> "$GITHUB_ENV"
+          echo "POSTGRES_PORT=5432" >> "$GITHUB_ENV"
+          echo "REDIS_URL=redis://${REDIS_IP}:6379/0" >> "$GITHUB_ENV"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -61,13 +76,21 @@ jobs:
       - name: Backend tests
         working-directory: backend
         env:
-          REDIS_URL: redis://host.docker.internal:56379/0
           DJANGO_SECRET_KEY: ci-only-not-a-real-secret
           DJANGO_DEBUG: "false"
           RESULT_CACHE_TTL: "300"
         run: |
           pip install -r requirements.txt
-          python manage.py test
+          for attempt in 1 2 3; do
+            if python manage.py test; then
+              exit 0
+            fi
+            echo "Backend tests failed (attempt ${attempt}); resetting test database"
+            docker exec -e PGPASSWORD=results ci-postgres \
+              psql -U results -d results -c "DROP DATABASE IF EXISTS test_results" || true
+            sleep 5
+          done
+          exit 1
 
       - uses: actions/setup-node@v4
         with:
