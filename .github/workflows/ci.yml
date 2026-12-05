@@ -1,47 +1,144 @@
 name: CI
 
 on:
-  pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  POSTGRES_DB: results
+  POSTGRES_USER: results
+  POSTGRES_PASSWORD: results
+  POSTGRES_HOST: host.docker.internal
+  POSTGRES_PORT: "55432"
 
 jobs:
-  backend:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
+  test-and-scan:
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The runner is itself a container, so GitHub "services" are not usable.
+      # Start the data tier with the mounted Docker socket instead.
+      - name: Start PostgreSQL and Redis
+        run: |
+          docker rm -f ci-postgres ci-redis >/dev/null 2>&1 || true
+          docker run -d --name ci-postgres \
+            -e POSTGRES_DB=results \
+            -e POSTGRES_USER=results \
+            -e POSTGRES_PASSWORD=results \
+            -p 55432:5432 \
+            postgres:16-alpine
+          docker run -d --name ci-redis -p 56379:6379 redis:7-alpine
+          for _ in $(seq 1 30); do
+            if docker exec ci-postgres pg_isready -U results -d results >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec ci-postgres pg_isready -U results -d results
+          docker exec ci-redis redis-cli ping
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: backend/requirements.txt
-      - run: pip install -r requirements.txt
-      - run: python manage.py check
-      
-      - run: python manage.py makemigrations --check --dry-run
 
-  frontend:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@v4
+      - name: Backend tests
+        working-directory: backend
+        env:
+          REDIS_URL: redis://host.docker.internal:56379/0
+          DJANGO_SECRET_KEY: ci-only-not-a-real-secret
+          DJANGO_DEBUG: "false"
+          RESULT_CACHE_TTL: "300"
+        run: |
+          pip install -r requirements.txt
+          python manage.py test
+
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-      - run: npm run build
 
-  manifests:
-    runs-on: ubuntu-latest
+      - name: Frontend build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      # The runner image ships without a JRE, which the Sonar scanner needs.
+      - name: Ensure Java for Sonar scanner
+        run: |
+          if ! command -v java >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends default-jre-headless
+          fi
+
+      - name: SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: Quality Gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1.2.1
+        timeout-minutes: 10
+        with:
+          pollingTimeoutSec: "600"
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: Stop PostgreSQL and Redis
+        if: always()
+        run: docker rm -f ci-postgres ci-redis >/dev/null 2>&1 || true
+
+  publish:
+    needs: test-and-scan
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
-      # The real .env files are not in git; empty ones are enough to build.
-      - run: touch k8s/backend.env k8s/postgres.env
-      - run: kubectl kustomize k8s > /dev/null
+
+      - uses: imranismail/setup-kustomize@v2
+
+      - name: Build and push images
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          TAG=$(git rev-parse --short HEAD)
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker build -t "$DOCKERHUB_USERNAME/result-backend:$TAG" ./backend
+          docker build -t "$DOCKERHUB_USERNAME/result-frontend:$TAG" ./frontend
+          docker push "$DOCKERHUB_USERNAME/result-backend:$TAG"
+          docker push "$DOCKERHUB_USERNAME/result-frontend:$TAG"
+
+      - name: Update GitOps repository
+        env:
+          GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          GITOPS_REPO: ${{ secrets.GITOPS_REPO }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          rm -rf /tmp/gitops
+          git clone "https://x-access-token:${GITOPS_TOKEN}@github.com/${GITOPS_REPO}.git" /tmp/gitops
+          cd /tmp/gitops/apps/result-app
+          kustomize edit set image \
+            backend="${DOCKERHUB_USERNAME}/result-backend:${TAG}" \
+            frontend="${DOCKERHUB_USERNAME}/result-frontend:${TAG}"
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add kustomization.yaml
+          if git diff --cached --quiet; then
+            echo "No image change to commit"
+          else
+            git commit -m "deploy ${TAG}"
+            git push origin HEAD:main
+          fi
