@@ -2,7 +2,6 @@ __pycache__/
 *.pyc
 .venv/
 venv/
-.env
 backend/staticfiles/
 frontend/node_modules/
 frontend/dist/
@@ -12,3 +11,5 @@ frontend/dist/
 
 k8s/*.env 
 
+config.bat
+node_modules

@@ -154,8 +154,3 @@ def upload_results(request):
         },
         status=status.HTTP_201_CREATED if (created or updated) else status.HTTP_400_BAD_REQUEST,
     )
-
-
-def _quality_gate_demo():
-    password = "demo-not-a-real-secret"
-    return eval("1 + 1"), password
