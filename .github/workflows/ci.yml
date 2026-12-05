@@ -124,11 +124,10 @@ jobs:
       - name: Update GitOps repository
         env:
           GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
-          GITOPS_REPO: ${{ secrets.GITOPS_REPO }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           rm -rf /tmp/gitops
-          git clone "https://x-access-token:${GITOPS_TOKEN}@github.com/${GITOPS_REPO}.git" /tmp/gitops
+          git clone https://github.com/S999Y/3-tier-app-gitops.git /tmp/gitops
           cd /tmp/gitops/apps/result-app
           kustomize edit set image \
             backend="${DOCKERHUB_USERNAME}/result-backend:${TAG}" \
@@ -138,7 +137,8 @@ jobs:
           git add kustomization.yaml
           if git diff --cached --quiet; then
             echo "No image change to commit"
-          else
-            git commit -m "deploy ${TAG}"
-            git push origin HEAD:main
+            exit 0
           fi
+          git commit -m "deploy ${TAG}"
+          git remote set-url origin "https://x-access-token:${GITOPS_TOKEN}@github.com/S999Y/3-tier-app-gitops.git"
+          git push origin HEAD:main
