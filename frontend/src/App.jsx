@@ -26,6 +26,10 @@ export default function App() {
       </header>
 
       <main>{tab === "student" ? <ResultSearch /> : <TeacherPortal />}</main>
+
+      <footer style={{ marginTop: "2rem", color: "#666", fontSize: "0.9rem" }}>
+        Build v2 — CI/CD demo
+      </footer>
     </div>
   );
 }
