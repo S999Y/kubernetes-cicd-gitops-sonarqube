@@ -39,13 +39,19 @@ jobs:
             -p 55432:5432 \
             postgres:16-alpine
           docker run -d --name ci-redis -p 56379:6379 redis:7-alpine
-          for _ in $(seq 1 30); do
-            if docker exec ci-postgres pg_isready -U results -d results >/dev/null 2>&1; then
+          for _ in $(seq 1 60); do
+            if docker exec ci-postgres pg_isready -h 127.0.0.1 -U results -d results >/dev/null 2>&1; then
               break
             fi
             sleep 2
           done
-          docker exec ci-postgres pg_isready -U results -d results
+          docker exec ci-postgres pg_isready -h 127.0.0.1 -U results -d results
+          for _ in $(seq 1 30); do
+            if docker exec ci-redis redis-cli ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
           docker exec ci-redis redis-cli ping
 
       - uses: actions/setup-python@v5
